@@ -1,6 +1,6 @@
 """A deterministic FFmpeg finishing pipeline. No network or AI credentials."""
 from __future__ import annotations
-import argparse, dataclasses, hashlib, html, json, math, os, re, shutil, subprocess, sys, textwrap, wave
+import argparse, array, csv, dataclasses, hashlib, html, json, math, os, re, shutil, subprocess, sys, textwrap, wave
 from pathlib import Path
 from typing import Any
 from . import __version__
@@ -51,6 +51,26 @@ def local(root, value, name):
     p=(root / value).resolve()
     if not p.is_file(): raise RelayError(f'{name}: file not found: {value}')
     return p
+
+def pcm48_samples(path):
+    """Use PCM sample counts, not rounded container duration, for the locked dialogue clock."""
+    if path.suffix.casefold() != '.wav':
+        raise RelayError('dialogue_audio must be a 48 kHz mono/stereo 16-bit PCM WAV')
+    try:
+        with wave.open(str(path),'rb') as w:
+            if (w.getframerate(), w.getsampwidth(), w.getcomptype()) != (SAMPLE_RATE,2,'NONE') or w.getnchannels() not in (1,2):
+                raise RelayError('dialogue_audio must be a 48 kHz mono/stereo 16-bit PCM WAV')
+            count=w.getnframes(); frame_bytes=w.getnchannels()*2
+            if not 0 < count <= 1800*SAMPLE_RATE: raise RelayError('dialogue_audio duration must be in (0, 1800] seconds')
+            # Detect truncated or inconsistent PCM without loading the complete track into memory.
+            remaining=count*frame_bytes
+            while remaining:
+                chunk=w.readframes(min(48000,remaining//frame_bytes))
+                if not chunk or len(chunk)%frame_bytes:raise RelayError('dialogue_audio contains truncated PCM data')
+                remaining-=len(chunk)
+            return count
+    except (wave.Error,EOFError) as e:
+        raise RelayError(f'dialogue_audio is not a readable PCM WAV: {e}') from e
 
 def hash_file(p):
     h=hashlib.sha256()
@@ -103,6 +123,10 @@ class Plan:
     cover_at:float
     background:Path|None
     background_gain:float
+    dialogue_audio:Path|None = None
+    dialogue_samples:int = 0
+    dialogue_gain:float = 0.0
+    source_srt:Path|None = None
     @property
     def frames(self): return sum(s.frames for s in self.shots)
     @property
@@ -123,7 +147,9 @@ def read_srt(path):
     for block in re.split(r'\n\s*\n',raw) if raw else []:
         lines=block.splitlines(); index=1 if lines[0].strip().isdigit() else 0
         if len(lines)<=index+1 or '-->' not in lines[index]: raise RelayError('invalid SRT block')
-        a,b=lines[index].split('-->',1); start=parse_time(a); end=parse_time(b.split()[0]); txt='\n'.join(lines[index+1:]).strip()
+        a,b=lines[index].split('-->',1)
+        if not b.strip():raise RelayError('invalid SRT end timestamp')
+        start=parse_time(a); end=parse_time(b.split()[0]); txt='\n'.join(lines[index+1:]).strip()
         if end<=start or not txt: raise RelayError('SRT contains an empty or reversed cue')
         cues.append(Cue(start,end,txt))
     if any(b.start<a.start for a,b in zip(cues,cues[1:])): raise RelayError('SRT cues must be ordered')
@@ -178,6 +204,10 @@ def load_plan(path, preview=False):
     if fps not in FPS or w%2 or h%2: raise RelayError('Use even dimensions and FPS 24, 25, 30, 50 or 60')
     if preview: w,h= max(2,round(w/2/2)*2),max(2,round(h/2/2)*2)
     raw=data.get('shots'); notes=[]; shots=[]; cues=[]; frame=0
+    dialogue_audio=local(root,data['dialogue_audio'],'dialogue_audio') if data.get('dialogue_audio') else None
+    dialogue_samples=pcm48_samples(dialogue_audio) if dialogue_audio else 0
+    dialogue_gain=numeric(data.get('dialogue_gain_db',0),'dialogue_gain_db',-40,20)
+    if not dialogue_audio and dialogue_gain:raise RelayError('dialogue_gain_db requires dialogue_audio')
     if not isinstance(raw,list) or not raw or len(raw)>500: raise RelayError('shots: expected 1–500 entries')
     info_cache={}
     def get(p):
@@ -189,10 +219,15 @@ def load_plan(path, preview=False):
         if not stream(vi,'video'): raise RelayError(f'shot {i}: visual has no image/video stream')
         kind='image' if visual.suffix.lower() in IMAGE_SUFFIX else 'video'
         voice=local(root,item['voice'],f'shot {i} voice') if item.get('voice') else None
+        if voice and dialogue_audio:raise RelayError(f'shot {i}: dialogue_audio and per-shot voice are mutually exclusive')
+        if dialogue_audio and any(item.get(k,0) for k in ('voice_delay','audio_start','gain_db','tail')):
+            raise RelayError(f'shot {i}: per-shot audio settings are incompatible with dialogue_audio')
         if voice and not stream(get(voice),'audio'): raise RelayError(f'shot {i}: voice has no audio stream')
         vs=numeric(item.get('video_start',0),f'shot {i} video_start',0,7200)
         if kind=='image' and vs: raise RelayError(f'shot {i}: video_start is for videos only')
-        vdur=duration(vi,'video'); source_audio=bool(stream(vi,'audio')) and item.get('use_source_audio',True) and not voice
+        vdur=duration(vi,'video'); source_audio=bool(stream(vi,'audio')) and item.get('use_source_audio',True) and not voice and not dialogue_audio
+        if dialogue_audio and stream(vi,'audio') and item.get('use_source_audio',True):
+            raise RelayError(f'shot {i}: set use_source_audio=false when using dialogue_audio')
         if kind=='video' and (not vdur or vs>=vdur): raise RelayError(f'shot {i}: video_start exceeds media duration')
         astart=numeric(item.get('audio_start',0),f'shot {i} audio_start',0,7200)
         adur=duration(get(voice),'audio') if voice else duration(vi,'audio') if source_audio else 0.0
@@ -201,6 +236,7 @@ def load_plan(path, preview=False):
         available=max(0,adur-offset); delay=numeric(item.get('voice_delay',0),f'shot {i} voice_delay',0,30)
         tail=numeric(item.get('tail',0.15 if voice else 0),f'shot {i} tail',0,30)
         default=delay+available+tail if voice else max(0,vdur-vs) if kind=='video' else 3.0
+        if dialogue_audio and 'duration' not in item:raise RelayError(f'shot {i}: dialogue_audio requires explicit shot durations')
         length=numeric(item.get('duration',default),f'shot {i} duration',1/fps,600)
         frames=max(1,math.ceil(length*fps-1e-8)); actual=frames/fps
         if voice and delay+available>actual+1/fps: raise RelayError(f'shot {i}: voice would be cut; increase duration or remove explicit duration')
@@ -220,10 +256,20 @@ def load_plan(path, preview=False):
         frame+=frames
     total=frame/fps
     if total>1800: raise RelayError('maximum timeline is 30 minutes')
+    if dialogue_audio:
+        planned_samples=frame*SAMPLE_RATE//fps
+        if dialogue_samples>planned_samples:
+            raise RelayError(f'dialogue_audio would be cut by {dialogue_samples-planned_samples} samples; extend the last shot or adjust cuts')
+        if dialogue_samples<planned_samples:
+            notes.append(f'Locked dialogue ends {float(planned_samples-dialogue_samples)/SAMPLE_RATE:.3f}s before picture; silence will fill the remaining samples')
     subs=data.get('subtitles',{})
     if not isinstance(subs,dict): raise RelayError('subtitles must be an object')
-    if subs.get('srt'): cues=read_srt(local(root,subs['srt'],'subtitles.srt'))
+    source_srt=local(root,subs['srt'],'subtitles.srt') if subs.get('srt') else None
+    if source_srt: cues=read_srt(source_srt)
+    elif dialogue_audio and cues:notes.append('Dialogue master uses estimated shot-based captions; import a timed SRT to retain exact cue positions')
+    if dialogue_audio and source_srt and any(c.end>total+.001 for c in cues):raise RelayError('locked dialogue SRT end exceeds picture timeline')
     if any(c.end>total+1/fps for c in cues): raise RelayError('subtitle end exceeds timeline')
+    if dialogue_audio and any(c.end>dialogue_samples/SAMPLE_RATE+.001 for c in cues):notes.append('Caption extends beyond the end of the dialogue master; review the silent tail')
     cues=[Cue(c.start,min(c.end,total),c.text) for c in cues if c.start<total]
     for a,b in zip(cues,cues[1:]):
         if b.start<a.end-0.01: notes.append('Overlapping subtitle cues (retained)')
@@ -237,7 +283,7 @@ def load_plan(path, preview=False):
     if not isinstance(title,str):raise RelayError('title must be text')
     background=local(root,data['background_audio'],'background_audio') if data.get('background_audio') else None
     if background and not stream(get(background),'audio'):raise RelayError('background_audio: no audio stream')
-    return Plan(path,title,w,h,fps,shots,cues,notes,bool(data.get('normalize_audio',True)),bool(subs.get('burn',True)),font,size,numeric(data.get('cover_at',min(1,max(0,total-1/fps))),'cover_at',0,max(0,total-1/fps)),background,numeric(data.get('background_gain_db',-24),'background_gain_db',-60,0))
+    return Plan(path,title,w,h,fps,shots,cues,notes,bool(data.get('normalize_audio',True)),bool(subs.get('burn',True)),font,size,numeric(data.get('cover_at',min(1,max(0,total-1/fps))),'cover_at',0,max(0,total-1/fps)),background,numeric(data.get('background_gain_db',-24),'background_gain_db',-60,0),dialogue_audio,dialogue_samples,dialogue_gain,source_srt)
 
 def geometry(s,w,h):
     if s.fit=='crop':return f'scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},setsar=1'
@@ -272,7 +318,57 @@ def render_audio(plan,s,out):
     ff('-ss',f'{offset:.6f}','-protocol_whitelist','file,pipe','-i',source,'-map','0:a:0','-vn','-af',af,'-c:a','pcm_s16le',out)
 
 def plan_dict(plan):
-    return {'version':1,'title':plan.title,'canvas':{'width':plan.width,'height':plan.height,'fps':plan.fps},'frames':plan.frames,'duration_seconds':round(plan.seconds,6),'shots':[{'index':s.number,'start':round(s.start_frame/plan.fps,6),'duration':round(s.frames/plan.fps,6),'frames':s.frames,'visual':s.visual.name,'audio':'separate voice' if s.voice else 'source' if s.source_audio else 'silence','fit':s.fit,'motion':s.motion} for s in plan.shots],'captions':len(plan.cues),'warnings':list(dict.fromkeys(plan.notes))}
+    return {'version':1,'title':plan.title,'canvas':{'width':plan.width,'height':plan.height,'fps':plan.fps},'frames':plan.frames,'duration_seconds':round(plan.seconds,6),'shots':[{'index':s.number,'start':round(s.start_frame/plan.fps,6),'duration':round(s.frames/plan.fps,6),'frames':s.frames,'visual':s.visual.name,'audio':'locked dialogue' if plan.dialogue_audio else 'separate voice' if s.voice else 'source' if s.source_audio else 'silence','fit':s.fit,'motion':s.motion} for s in plan.shots],'captions':len(plan.cues),'audio_mode':'locked_dialogue' if plan.dialogue_audio else 'shot_audio','dialogue_input_samples':plan.dialogue_samples if plan.dialogue_audio else None,'dialogue_timeline_samples':plan.frames*SAMPLE_RATE//plan.fps,'dialogue_padding_samples':plan.frames*SAMPLE_RATE//plan.fps-plan.dialogue_samples if plan.dialogue_audio else None,'warnings':list(dict.fromkeys(plan.notes))}
+
+def safe_cell(value):
+    # Text columns may be opened in spreadsheets. Preserve the strings without evaluating formulas.
+    if isinstance(value,str) and value.lstrip().startswith(('=','+','-','@')):return "'"+value
+    return value
+
+
+def write_edit_sheet(path,plan,exclusive=False):
+    """Generic CSV, not a proprietary NLE project. End frame/sample is exclusive."""
+    with Path(path).open('x' if exclusive else 'w',encoding='utf-8-sig',newline='') as f:
+        w=csv.writer(f)
+        w.writerow(['shot','start_frame','end_frame','duration_frames','fps','start_sample_48k','end_sample_48k','start_seconds','end_seconds','visual','source_kind','video_start_seconds','fit','motion','transition','audio_mode','caption'])
+        for s in plan.shots:
+            end=s.start_frame+s.frames
+            visual=s.visual.relative_to(plan.manifest.parent).as_posix() if s.visual.is_relative_to(plan.manifest.parent) else s.visual.name
+            w.writerow([s.number,s.start_frame,end,s.frames,plan.fps,s.start_frame*SAMPLE_RATE//plan.fps,end*SAMPLE_RATE//plan.fps,f'{s.start_frame/plan.fps:.6f}',f'{end/plan.fps:.6f}',safe_cell(visual),s.source_kind,f'{s.video_start:.6f}',s.fit,s.motion,s.transition,'locked_dialogue' if plan.dialogue_audio else 'voice' if s.voice else 'source' if s.source_audio else 'silence',safe_cell(s.caption)])
+
+
+def write_locked_pcm(source,out,expected_samples,gain_db=0):
+    """Convert mono to dual-mono and pad to exact frame samples; no shot-boundary recuts."""
+    gain=10**(gain_db/20); count=0; clipped=0
+    with wave.open(str(source),'rb') as a, wave.open(str(out),'wb') as b:
+        channels=a.getnchannels()
+        if (a.getframerate(),a.getsampwidth(),a.getcomptype())!=(SAMPLE_RATE,2,'NONE') or channels not in (1,2):raise RelayError('dialogue_audio format changed while rendering')
+        b.setnchannels(2);b.setsampwidth(2);b.setframerate(SAMPLE_RATE)
+        if a.getnframes()>expected_samples:raise RelayError('dialogue_audio would be cut')
+        while True:
+            raw=a.readframes(48000)
+            if not raw:break
+            count+=len(raw)//(channels*2)
+            if count>expected_samples:raise RelayError('dialogue_audio would be cut')
+            if channels==2 and gain_db==0:b.writeframesraw(raw);continue
+            values=array.array('h');values.frombytes(raw)
+            if sys.byteorder!='little':values.byteswap()
+            if gain_db!=0:
+                for i,x in enumerate(values):
+                    y=round(x*gain)
+                    if y>32767 or y<-32768:clipped+=1
+                    values[i]=min(32767,max(-32768,y))
+            if channels==1:
+                stereo=array.array('h',[0])*(len(values)*2)
+                stereo[::2]=values;stereo[1::2]=values;values=stereo
+            if sys.byteorder!='little':values.byteswap()
+            b.writeframesraw(values.tobytes())
+        if count!=a.getnframes():raise RelayError('dialogue_audio truncated while rendering')
+        remain=expected_samples-count
+        while remain:
+            size=min(remain,48000);b.writeframesraw(bytes(size*4));remain-=size
+    return clipped
+
 
 def join_waves(files,out):
     with wave.open(str(out),'wb') as w:
@@ -320,7 +416,14 @@ def audit(path, srt=None, deep=False):
     return {'file':Path(path).name,'width':v['width'],'height':v['height'],'fps':v.get('avg_frame_rate'),'actual_frames':int(v['nb_frames']) if str(v.get('nb_frames','')).isdigit() else None,'video_codec':v.get('codec_name'),'video_duration':vd,'audio_codec':a.get('codec_name') if a else None,'audio_duration':ad,'audio_sample_rate':a.get('sample_rate') if a else None,'audio_video_delta_seconds':round(ad-vd,6) if a else None,'captions':count,'bytes':Path(path).stat().st_size,'audio_levels':volume,'warnings':warnings,'deep_checks':findings}
 
 def build(plan,out,resume=False):
-    out=Path(out).resolve(); out.mkdir(parents=True,exist_ok=True); cache=out/'cache';cache.mkdir(exist_ok=True)
+    out=Path(out).resolve()
+    inputs={s.visual for s in plan.shots}|{s.voice for s in plan.shots if s.voice}|{p for p in (plan.background,plan.dialogue_audio,plan.manifest,plan.source_srt) if p}
+    outputs=('reel.mp4','reel.tmp.mp4','mobile.mp4','cover.jpg','captions.srt','captions.vtt','captions.ass','timeline.json','timeline.csv','qc.json','review.html','joined.mp4','dialogue.wav','dialogue.tmp.wav','concat.txt')
+    if any((out/name).resolve() in inputs for name in outputs):raise RelayError('Output would overwrite an input; choose a different --out directory')
+    if any((out/name).is_symlink() for name in outputs):raise RelayError('A named output is a symlink; choose a different --out directory')
+    out.mkdir(parents=True,exist_ok=True); cache=out/'cache'
+    if cache.is_symlink():raise RelayError('Cache directory is a symlink; choose a different --out directory')
+    cache.mkdir(exist_ok=True)
     # Cache only successful intermediates; fingerprints include content and render settings.
     paths=[];audios=[]; hashes={}
     for s in plan.shots:
@@ -329,15 +432,31 @@ def build(plan,out,resume=False):
         members=dataclasses.asdict(s);members.pop('start_frame');members['visual']=hashes[s.visual];members['voice']=hashes[s.voice] if s.voice else None
         key=hashlib.sha256(json.dumps([__version__,plan.width,plan.height,plan.fps,members],sort_keys=True).encode()).hexdigest()[:20]
         v=cache/(key+'.mp4');a=cache/(key+'.wav')
-        if not resume or not v.exists() or not a.exists() or v.stat().st_size==0 or a.stat().st_size<44:
-            vt=cache/(key+'.tmp.mp4');at=cache/(key+'.tmp.wav')
-            render_visual(plan,s,vt);render_audio(plan,s,at);os.replace(vt,v);os.replace(at,a)
-        paths.append(v);audios.append(a);print(f'Shot {s.number}/{len(plan.shots)}',file=sys.stderr,flush=True)
-    write_subs(out,plan.cues,plan.width,plan.height,plan.font,plan.caption_size);save_json(out/'timeline.json',plan_dict(plan))
+        vt=cache/(key+'.tmp.mp4');at=cache/(key+'.tmp.wav')
+        if any(p.is_symlink() for p in (v,a,vt,at)):raise RelayError('A cache entry is a symlink; use a different --out directory')
+        needs_audio=not plan.dialogue_audio and (not a.exists() or a.stat().st_size<44)
+        if not resume or not v.exists() or v.stat().st_size==0:
+            render_visual(plan,s,vt);os.replace(vt,v)
+        if not plan.dialogue_audio and (not resume or needs_audio):
+            render_audio(plan,s,at);os.replace(at,a)
+        paths.append(v)
+        if not plan.dialogue_audio:audios.append(a)
+        print(f'Shot {s.number}/{len(plan.shots)}',file=sys.stderr,flush=True)
+    write_subs(out,plan.cues,plan.width,plan.height,plan.font,plan.caption_size);save_json(out/'timeline.json',plan_dict(plan));write_edit_sheet(out/'timeline.csv',plan)
     # Fixed generated cache filenames avoid concat path escaping and shell execution.
     (out/'concat.txt').write_text(''.join(f"file 'cache/{p.name}'\n" for p in paths),encoding='utf-8')
     ff('-f','concat','-safe','1','-i','concat.txt','-c','copy','joined.mp4',cwd=out)
-    join_waves(audios,out/'dialogue.wav')
+    clipped=0
+    if plan.dialogue_audio:
+        # PCM is copied in one pass so cuts cannot add/drop samples at shot boundaries.
+        samples=plan.frames*SAMPLE_RATE//plan.fps;tmp=out/'dialogue.tmp.wav'
+        try:
+            if pcm48_samples(plan.dialogue_audio)!=plan.dialogue_samples:raise RelayError('dialogue_audio sample count changed since planning')
+            clipped=write_locked_pcm(plan.dialogue_audio,tmp,samples,plan.dialogue_gain)
+            if pcm48_samples(tmp)!=samples:raise RelayError('Locked dialogue output sample count differs from picture timeline')
+            os.replace(tmp,out/'dialogue.wav')
+        finally:tmp.unlink(missing_ok=True)
+    else:join_waves(audios,out/'dialogue.wav')
     cmd=['-i','joined.mp4','-i','dialogue.wav']; audio_label='[1:a]'
     if plan.background:
         cmd+=['-stream_loop','-1','-protocol_whitelist','file,pipe','-i',plan.background]
@@ -351,7 +470,9 @@ def build(plan,out,resume=False):
     # Cover source is the joined clean video, before caption burn-in.
     ff('-ss',f'{plan.cover_at:.6f}','-i','joined.mp4','-frames:v','1','cover.jpg',cwd=out)
     ff('-i','reel.mp4','-vf','scale=540:960:force_original_aspect_ratio=decrease:force_divisible_by=2','-c:v','libx264','-preset','veryfast','-crf','25','-threads','2','-c:a','aac','-b:a','96k','-movflags','+faststart','mobile.mp4',cwd=out)
-    report=audit(out/'reel.mp4',out/'captions.srt');report['expected_duration']=plan.seconds;report['expected_frames']=plan.frames;report['timeline_warnings']=list(dict.fromkeys(plan.notes));save_json(out/'qc.json',report);write_review(out,plan,report)
+    report=audit(out/'reel.mp4',out/'captions.srt');report['expected_duration']=plan.seconds;report['expected_frames']=plan.frames;report['audio_mode']='locked_dialogue' if plan.dialogue_audio else 'shot_audio';report['dialogue_input_samples']=plan.dialogue_samples if plan.dialogue_audio else None;report['dialogue_timeline_samples']=plan.frames*SAMPLE_RATE//plan.fps;report['dialogue_gain_clipped_samples']=clipped if plan.dialogue_audio else None;report['dialogue_padding_samples']=plan.frames*SAMPLE_RATE//plan.fps-plan.dialogue_samples if plan.dialogue_audio else None;report['timeline_warnings']=list(dict.fromkeys(plan.notes));
+    if clipped:report['warnings'].append(f'Locked dialogue gain saturated {clipped} input channel samples; lower dialogue_gain_db')
+    save_json(out/'qc.json',report);write_review(out,plan,report)
     if abs(report['video_duration']-plan.seconds)>1/plan.fps+.02:raise RelayError('Rendered duration differs from timeline')
     if report['actual_frames'] is not None and report['actual_frames']!=plan.frames:raise RelayError('Rendered frame count differs from timeline')
     return report
@@ -359,9 +480,12 @@ def build(plan,out,resume=False):
 def write_review(out,plan,report):
     rows=''.join(f'<tr><td>{s.number}</td><td><button data-time="{s.start_frame/plan.fps:.3f}">{s.start_frame/plan.fps:.2f}s</button></td><td>{s.frames/plan.fps:.2f}s</td><td>{html.escape(s.visual.name)}</td><td>{html.escape(s.caption)}</td></tr>' for s in plan.shots)
     warning=''.join(f'<li>{html.escape(x)}</li>' for x in report['warnings']+report['timeline_warnings']) or '<li>No automated warnings</li>'
-    page="""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FrameRelay review</title><style>body{font:16px system-ui;background:#10131a;color:#e9edf4;margin:0}header,main{max-width:1100px;margin:auto;padding:24px}header{border-bottom:1px solid #293247}.grid{display:grid;grid-template-columns: minmax(230px,340px) 1fr;gap:24px}video{width:100%;max-height:70vh;background:#000;border-radius:12px}section{background:#1b2230;border-radius:12px;padding:22px;margin:12px 0;overflow:auto}h1{font-size:28px}.muted{color:#a7b3c9}table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:10px;text-align:left;border-bottom:1px solid #374052}button,a{color:#79e0bb;background:transparent;border:0;cursor:pointer}pre{white-space:pre-wrap}.pill{display:inline-block;background:#214f45;color:#9ff4d9;padding:5px 12px;border-radius:18px}img{max-width:100%;border-radius:8px}@media(max-width:720px){.grid{grid-template-columns:1fr}header,main{padding:14px}}</style><header><span class="pill">OFFLINE REVIEW</span><h1>__TITLE__</h1><p class="muted">FrameRelay · review before publication · local files only</p></header><main><div class="grid"><div><video controls playsinline src="reel.mp4"></video><section><h2>Cover</h2><img src="cover.jpg" alt="Cover frame"><p><a href="mobile.mp4">Mobile preview</a> · <a href="captions.srt">SRT</a> · <a href="captions.vtt">VTT</a></p></section></div><div><section><h2>Render quality</h2><p>__SUMMARY__</p><ul>__WARNINGS__</ul><p class="muted">Audio checks measure levels and duration, not spoken-word accuracy or lip sync.</p><a href="qc.json">Full JSON report</a></section><section><h2>Shot timeline</h2><table><thead><tr><th>#</th><th>Start</th><th>Duration</th><th>Visual</th><th>Caption</th></tr></thead><tbody>__ROWS__</tbody></table></section></div></div></main><script>document.querySelectorAll('button[data-time]').forEach(b=>b.onclick=()=>{const v=document.querySelector('video');v.currentTime=Number(b.dataset.time);v.play().catch(()=>{});});</script></html>"""
+    page="""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FrameRelay review</title><style>body{font:16px system-ui;background:#10131a;color:#e9edf4;margin:0}header,main{max-width:1100px;margin:auto;padding:24px}header{border-bottom:1px solid #293247}.grid{display:grid;grid-template-columns: minmax(230px,340px) 1fr;gap:24px}video{width:100%;max-height:70vh;background:#000;border-radius:12px}section{background:#1b2230;border-radius:12px;padding:22px;margin:12px 0;overflow:auto}h1{font-size:28px}.muted{color:#a7b3c9}table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:10px;text-align:left;border-bottom:1px solid #374052}button,a{color:#79e0bb;background:transparent;border:0;cursor:pointer}pre{white-space:pre-wrap}.pill{display:inline-block;background:#214f45;color:#9ff4d9;padding:5px 12px;border-radius:18px}img{max-width:100%;border-radius:8px}@media(max-width:720px){.grid{grid-template-columns:1fr}header,main{padding:14px}}</style><header><span class="pill">OFFLINE REVIEW</span><h1>__TITLE__</h1><p class="muted">FrameRelay · review before publication · local files only</p></header><main><div class="grid"><div><video controls playsinline src="reel.mp4">__TRACK__</video><section><h2>Cover</h2><img src="cover.jpg" alt="Cover frame"><p><a href="mobile.mp4">Mobile preview</a> · <a href="captions.srt">SRT</a> · <a href="captions.vtt">VTT</a> · <a href="timeline.csv">Edit sheet (CSV)</a></p></section></div><div><section><h2>Render quality</h2><p>__SUMMARY__</p><ul>__WARNINGS__</ul><p class="muted">Audio checks measure levels and duration, not spoken-word accuracy or lip sync.</p><a href="qc.json">Full JSON report</a></section><section><h2>Shot timeline</h2><table><thead><tr><th>#</th><th>Start</th><th>Duration</th><th>Visual</th><th>Caption</th></tr></thead><tbody>__ROWS__</tbody></table></section></div></div></main><script>document.querySelectorAll('button[data-time]').forEach(b=>b.onclick=()=>{const v=document.querySelector('video');v.currentTime=Number(b.dataset.time);v.play().catch(()=>{});});</script></html>"""
     summary=f'{plan.width} × {plan.height} · {plan.fps} fps · {plan.seconds:.2f}s · {len(plan.shots)} shots · {len(plan.cues)} captions'
-    for key,val in {'__TITLE__':html.escape(plan.title),'__SUMMARY__':summary,'__WARNINGS__':warning,'__ROWS__':rows}.items():page=page.replace(key,val)
+    if plan.dialogue_audio:summary+=f' · locked dialogue {plan.dialogue_samples:,} input samples → {plan.frames*SAMPLE_RATE//plan.fps:,} timeline samples'
+    track='<track kind="subtitles" src="captions.vtt" label="Dialogue captions" default>' if not plan.burn and plan.cues else ''
+    slots={'__TITLE__':html.escape(plan.title),'__SUMMARY__':summary,'__WARNINGS__':warning,'__ROWS__':rows,'__TRACK__':track}
+    page=re.sub('|'.join(slots),lambda m:slots[m.group()],page)
     (out/'review.html').write_text(page,encoding='utf-8')
 
 def scaffold(directory,output):
@@ -382,8 +506,50 @@ def scaffold(directory,output):
     return target
 
 
+def attach_dialogue(manifest,audio,srt,output,replace_shot_audio=False,extend_last=False,preserve_levels=False):
+    """Copy a visual plan and attach a locked, previously edited dialogue WAV / timed SRT."""
+    manifest=Path(manifest).resolve(); root=manifest.parent
+    output=Path(output).resolve()
+    if output.parent!=root or output.suffix.casefold()!='.json':
+        raise RelayError('output must be a new .json beside the original manifest')
+    if output.exists():raise RelayError('output already exists; choose a different filename')
+    # Input names are normal CLI paths, then stored relative to the project for portability.
+    audio=Path(audio).resolve();srt=Path(srt).resolve()
+    for path in (audio,srt):
+        if not path.is_file() or not path.is_relative_to(root):raise RelayError('dialogue WAV and SRT must be files within the project directory')
+    samples=pcm48_samples(audio); read_srt(srt)
+    plan=load_plan(manifest)
+    data=json.loads(manifest.read_text(encoding='utf-8-sig'))
+    if plan.dialogue_audio:raise RelayError('manifest already contains a dialogue_audio; edit a copy instead')
+    if not replace_shot_audio and any(s.voice or s.source_audio for s in plan.shots):
+        raise RelayError('existing per-shot audio; pass --replace-shot-audio only if you intend to replace it')
+    needed=(samples+SAMPLE_RATE//plan.fps-1)//(SAMPLE_RATE//plan.fps)
+    extra=max(0,needed-plan.frames)
+    if extra and not extend_last:raise RelayError(f'dialogue is longer than picture by {extra} frame(s); use --extend-last if intended')
+    for item,shot in zip(data['shots'],plan.shots):
+        item['duration']=(shot.frames+(extra if shot.number==len(plan.shots) else 0))/plan.fps
+        for key in ('voice','voice_delay','audio_start','gain_db','tail'):item.pop(key,None)
+        item['use_source_audio']=False
+    data['dialogue_audio']=audio.relative_to(root).as_posix()
+    data.setdefault('subtitles',{})['srt']=srt.relative_to(root).as_posix()
+    if preserve_levels:data['normalize_audio']=False
+    # Verify original and new plans and keep the original file safe. A temporary file beside
+    # the manifest is required for relative media resolution; use unique, exclusive creation.
+    import tempfile
+    fd,tmp=tempfile.mkstemp(prefix='.framerelay-attach-',suffix='.json',dir=root);os.close(fd);tmp=Path(tmp)
+    try:
+        save_json(tmp,data);locked=load_plan(tmp)
+        if locked.frames!=plan.frames+extra:raise RelayError('new cut durations changed unexpectedly')
+        with output.open('x',encoding='utf-8') as f:json.dump(data,f,ensure_ascii=False,indent=2);f.write('\n')
+    finally:tmp.unlink(missing_ok=True)
+    return {'manifest':str(output),'frames':locked.frames,'dialogue_samples':samples,'extra_last_shot_frames':extra,'original_frames':plan.frames,'captions':len(locked.cues),'warnings':locked.notes}
+
+
 def demo(directory):
     d=Path(directory).resolve();d.mkdir(parents=True,exist_ok=True)
+    # Never overwrite existing files in an example directory.
+    generated=['project.json']+[f'{prefix}{i}.{ext}' for i in range(1,4) for prefix,ext in [('scene','png'),('cue','wav')]]
+    if any((d/name).exists() or (d/name).is_symlink() for name in generated):raise RelayError('Demo would overwrite existing files; choose a fresh directory')
     # Original graphic fixtures and short nonmusical test tones (NOT voice recordings).
     for i,color in enumerate(('0x16465b','0x8c4a2d','0x271f43'),1):
         ff('-f','lavfi','-i',f'color=c={color}:s=540x960','-vf',f'drawbox=x=110:y=120:w=320:h=320:color=white@0.9:t=fill,drawbox=x={80+i*40}:y=490:w=180:h=180:color=0xf5c15b:t=fill','-frames:v','1',d/f'scene{i}.png')
@@ -416,10 +582,19 @@ def batch(manifests,out,preview=False,resume=False):
     return {'complete':sum(x['status']=='complete' for x in results),'failed':sum(x['status']=='failed' for x in results),'jobs':results}
 
 def main(argv=None):
+    # CLI JSON and diagnostics have a stable UTF-8 byte encoding even when
+    # Windows redirects text through a legacy code page. A replaced/captured
+    # text stream (e.g. StringIO) is left alone. Escaping lone surrogates also
+    # keeps filesystem-path diagnostics printable on every platform.
+    for stream in (sys.stdout,sys.stderr):
+        reconfigure=getattr(stream,'reconfigure',None)
+        if callable(reconfigure):reconfigure(encoding='utf-8',errors='backslashreplace')
     ap=argparse.ArgumentParser(prog='framerelay',description=__doc__);ap.add_argument('--version',action='version',version=__version__);sub=ap.add_subparsers(dest='command',required=True)
     for cmd in ('plan','build'):
         p=sub.add_parser(cmd);p.add_argument('manifest');p.add_argument('--preview',action='store_true')
         if cmd=='build':p.add_argument('--out',required=True);p.add_argument('--resume',action='store_true')
+    p=sub.add_parser('edit-sheet');p.add_argument('manifest');p.add_argument('--out',required=True)
+    p=sub.add_parser('attach-dialogue');p.add_argument('manifest');p.add_argument('--audio',required=True);p.add_argument('--srt',required=True);p.add_argument('--out',required=True);p.add_argument('--replace-shot-audio',action='store_true');p.add_argument('--extend-last',action='store_true');p.add_argument('--preserve-levels',action='store_true')
     p=sub.add_parser('audit');p.add_argument('video');p.add_argument('--srt');p.add_argument('--json-out');p.add_argument('--deep',action='store_true')
     p=sub.add_parser('demo');p.add_argument('directory')
     p=sub.add_parser('scaffold');p.add_argument('directory');p.add_argument('--output',default='project.json')
@@ -435,6 +610,12 @@ def main(argv=None):
         if args.command=='serve':
             from .studio_server import serve
             serve(args.workspace,args.port);return 0
+        if args.command=='attach-dialogue':
+            result=attach_dialogue(args.manifest,args.audio,args.srt,args.out,args.replace_shot_audio,args.extend_last,args.preserve_levels);print(json.dumps(result,ensure_ascii=False,indent=2));return 0
+        if args.command=='edit-sheet':
+            out=Path(args.out)
+            if out.exists():raise RelayError('edit sheet already exists; choose a new output file')
+            plan=load_plan(args.manifest);write_edit_sheet(out,plan,exclusive=True);print(out);return 0
         if args.command=='budget':
             plan=load_plan(args.manifest);result=estimate_budget(plan,args.clip_seconds,args.credits_per_clip,args.attempts,args.usable_fraction,args.price_per_credit,args.generated_fraction);print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         if args.command=='batch':
