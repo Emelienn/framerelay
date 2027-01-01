@@ -56,16 +56,23 @@ class DialogueIntegrationTests(unittest.TestCase):
     def attach(self,**kwargs):return cli.attach_dialogue(self.source,self.master,self.srt,self.out,**kwargs)
     def test_actual_cli_attach_and_render_exact_pcm(self):
         before=self.source.read_bytes()
-        p=subprocess.run([sys.executable,'-m','framerelay','attach-dialogue',str(self.source),'--audio',str(self.master),'--srt',str(self.srt),'--out',str(self.out),'--preserve-levels'],capture_output=True,encoding='utf-8',env=os.environ.copy())
+        # Force a restrictive redirected stream, reproducing the Windows failure
+        # while also checking the exact Cyrillic cue/warnings in the UTF-8 output.
+        env={**os.environ,'PYTHONIOENCODING':'ascii'}
+        p=subprocess.run([sys.executable,'-m','framerelay','attach-dialogue',str(self.source),'--audio',str(self.master),'--srt',str(self.srt),'--out',str(self.out),'--preserve-levels'],capture_output=True,encoding='utf-8',env=env)
         self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(json.loads(p.stdout)['frames'],48);self.assertEqual(before,self.source.read_bytes())
         locked=json.loads(self.out.read_text(encoding='utf-8'));self.assertEqual(locked['dialogue_audio'],'master.wav');self.assertEqual(locked['subtitles']['srt'],'dialogue.srt')
-        target=self.root/'render-locked';p=subprocess.run([sys.executable,'-m','framerelay','build',str(self.out),'--out',str(target),'--preview'],capture_output=True,encoding='utf-8')
+        target=self.root/'render-locked';p=subprocess.run([sys.executable,'-m','framerelay','build',str(self.out),'--out',str(target),'--preview'],capture_output=True,encoding='utf-8',env=env)
         self.assertEqual(p.returncode,0,p.stderr);q=json.loads(p.stdout);self.assertEqual(q['actual_frames'],48);self.assertLess(abs(q['audio_video_delta_seconds']),.1);self.assertEqual(q['audio_mode'],'locked_dialogue');self.assertEqual(q['dialogue_input_samples'],90001);self.assertEqual(q['dialogue_timeline_samples'],96000)
         self.assertEqual(cli.read_srt(target/'captions.srt'),cli.read_srt(self.srt));n,ch,out=pcm_bytes(target/'dialogue.wav');self.assertEqual((n,ch),(96000,2))
         _,_,raw=pcm_bytes(self.master);v=array.array('h');v.frombytes(raw);expected=array.array('h',[0])*(2*96000);expected[:2*len(v):2]=v;expected[1:2*len(v):2]=v
         self.assertEqual(out,expected.tobytes())
         with (target/'timeline.csv').open(encoding='utf-8-sig',newline='') as f:rows=list(csv.DictReader(f))
         self.assertEqual(rows[1]['start_sample_48k'],'48000');self.assertEqual(rows[1]['end_frame'],'48');self.assertEqual(rows[0]['caption'],"'=not-formula")
+    def test_unicode_diagnostic_under_ascii_redirect(self):
+        broken=self.root/'missing-project-Ж.json'
+        p=subprocess.run([sys.executable,'-m','framerelay','plan',str(broken)],capture_output=True,encoding='utf-8',env={**os.environ,'PYTHONIOENCODING':'ascii'})
+        self.assertEqual(p.returncode,2);self.assertIn('Ж',p.stderr);self.assertIn('FrameRelay:',p.stderr);self.assertNotIn('Traceback',p.stderr)
     def test_explicit_extend_last_and_no_overwrite(self):
         write_pcm(self.master,[0]*96001)
         with self.assertRaisesRegex(cli.RelayError,'1 frame'):self.attach()
