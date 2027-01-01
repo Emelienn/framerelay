@@ -1,0 +1,12 @@
+{
+  "$schema": "../manifest.schema.json",
+  "version": 1,
+  "title": "Example (replace paths with your own assets)",
+  "canvas": {"width": 1080, "height": 1920, "fps": 24},
+  "normalize_audio": true,
+  "subtitles": {"font": "DejaVu Sans", "burn": true},
+  "shots": [
+    {"visual": "scene01.png", "voice": "scene01.wav", "caption": "Hello, world.", "motion": "push", "tail": 0.25},
+    {"visual": "scene02.mp4", "duration": 3.5, "fit": "blur", "transition": "fade"}
+  ]
+}
