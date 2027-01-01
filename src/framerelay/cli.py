@@ -582,6 +582,13 @@ def batch(manifests,out,preview=False,resume=False):
     return {'complete':sum(x['status']=='complete' for x in results),'failed':sum(x['status']=='failed' for x in results),'jobs':results}
 
 def main(argv=None):
+    # CLI JSON and diagnostics have a stable UTF-8 byte encoding even when
+    # Windows redirects text through a legacy code page. A replaced/captured
+    # text stream (e.g. StringIO) is left alone. Escaping lone surrogates also
+    # keeps filesystem-path diagnostics printable on every platform.
+    for stream in (sys.stdout,sys.stderr):
+        reconfigure=getattr(stream,'reconfigure',None)
+        if callable(reconfigure):reconfigure(encoding='utf-8',errors='backslashreplace')
     ap=argparse.ArgumentParser(prog='framerelay',description=__doc__);ap.add_argument('--version',action='version',version=__version__);sub=ap.add_subparsers(dest='command',required=True)
     for cmd in ('plan','build'):
         p=sub.add_parser(cmd);p.add_argument('manifest');p.add_argument('--preview',action='store_true')
