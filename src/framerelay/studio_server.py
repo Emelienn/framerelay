@@ -7,7 +7,7 @@ from typing import Any
 from .cli import RelayError, load_plan, save_json
 
 STATIC = Path(__file__).resolve().parent / 'static'
-OUTPUT_FILES = {'reel.mp4','mobile.mp4','cover.jpg','captions.srt','captions.vtt','captions.ass','timeline.json','qc.json','review.html'}
+OUTPUT_FILES = {'reel.mp4','mobile.mp4','cover.jpg','captions.srt','captions.vtt','captions.ass','timeline.json','timeline.csv','qc.json','review.html'}
 MAX_BODY = 2*1024*1024
 
 @dataclass
@@ -60,6 +60,7 @@ class RenderQueue:
         if not isinstance(subs,dict):raise RelayError('subtitles must be an object')
         if subs.get('srt'):assets.append(subs['srt'])
         if data.get('background_audio'):assets.append(data['background_audio'])
+        if data.get('dialogue_audio'):assets.append(data['dialogue_audio'])
         for x in assets:
             if not isinstance(x,str) or not x or Path(x).is_absolute():raise RelayError('Studio assets must use relative paths')
             within(self.root,directory/x)
@@ -95,6 +96,7 @@ class RenderQueue:
                 data=json.loads(job.manifest.read_text(encoding='utf-8'))
                 paths=[s[k] for s in data['shots'] for k in ('visual','voice') if s.get(k)]
                 if data.get('background_audio'):paths.append(data['background_audio'])
+                if data.get('dialogue_audio'):paths.append(data['dialogue_audio'])
                 if data.get('subtitles',{}).get('srt'):paths.append(data['subtitles']['srt'])
                 for path in paths:within(self.root,job.directory/path)
                 within(self.root,job.output);within(self.root,job.manifest)
@@ -118,7 +120,7 @@ class RenderQueue:
             finally:self.pending.task_done()
 
 class StudioHandler(http.server.BaseHTTPRequestHandler):
-    server_version='FrameRelayStudio/0.2'
+    server_version='FrameRelayStudio/0.3'
     @property
     def studio(self):return self.server.studio
     def log_message(self,fmt,*args):pass
