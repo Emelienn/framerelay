@@ -43,6 +43,22 @@ class StudioHTTPTests(unittest.TestCase):
         status,part,h=self.request(f'/r/{jid}/reel.mp4',headers={'Range':'bytes=0-63'});self.assertEqual(status,206);self.assertEqual(len(part),64);self.assertEqual(h['Accept-Ranges'],'bytes')
         q=json.loads(self.request(f'/r/{jid}/qc.json')[1]);self.assertEqual(q['actual_frames'],149);self.assertLess(abs(q['audio_video_delta_seconds']),.1)
         self.assertEqual(json.loads((self.project/'project.json').read_text(encoding='utf-8')),self.data)
+    def test_locked_dialogue_queued_and_edit_sheet(self):
+        import wave,csv,io
+        src=self.project/'master.wav'
+        with wave.open(str(src),'wb') as w:
+            w.setnchannels(1);w.setsampwidth(2);w.setframerate(48000);w.writeframes(bytes(48000*2))
+        data={'version':1,'title':'Master fixture','dialogue_audio':'master.wav','normalize_audio':False,'shots':[{'visual':'scene1.png','duration':1}]}
+        with self.assertRaises(urllib.error.HTTPError) as cm:self.request('/api/jobs',{'directory':'episode','manifest':{**data,'dialogue_audio':'../../outside.wav'}})
+        self.assertEqual(cm.exception.code,400)
+        status,body,_=self.request('/api/jobs',{'directory':'episode','manifest':data,'preview':True});self.assertEqual(status,201);job=json.loads(body);jid=job['id']
+        deadline=time.monotonic()+70
+        while time.monotonic()<deadline:
+            job=next(j for j in self.get_jobs() if j['id']==jid)
+            if job['status'] in ('complete','failed'):break
+            time.sleep(.15)
+        self.assertEqual(job['status'],'complete',job);q=json.loads(self.request(f'/r/{jid}/qc.json')[1]);self.assertEqual(q['dialogue_input_samples'],48000);self.assertEqual(q['actual_frames'],24)
+        status,body,_=self.request(f'/r/{jid}/timeline.csv');self.assertEqual(status,200);row=next(csv.DictReader(io.StringIO(body.decode('utf-8-sig'))));self.assertEqual(row['audio_mode'],'locked_dialogue');self.assertEqual(row['end_sample_48k'],'48000')
     def test_queue_cancel(self):
         # A queued job is safely cancellable; running jobs are intentionally not aborted.
         with self.server.studio.lock:
