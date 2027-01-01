@@ -7,7 +7,7 @@ from framerelay.studio_server import StudioHTTPServer, RenderQueue, within
 class StudioHTTPTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp=tempfile.TemporaryDirectory();cls.root=Path(cls.tmp.name);cls.project=cls.root/'episode';cls.project.mkdir();manifest=cli.demo(cls.project);cls.data=json.loads(manifest.read_text());cls.server=StudioHTTPServer(cls.root,0);cls.base=f'http://127.0.0.1:{cls.server.server_port}';cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True);cls.thread.start()
+        cls.tmp=tempfile.TemporaryDirectory();cls.root=Path(cls.tmp.name);cls.project=cls.root/'episode';cls.project.mkdir();manifest=cli.demo(cls.project);cls.data=json.loads(manifest.read_text(encoding='utf-8'));cls.server=StudioHTTPServer(cls.root,0);cls.base=f'http://127.0.0.1:{cls.server.server_port}';cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True);cls.thread.start()
         html=urllib.request.urlopen(cls.base+'/').read().decode();cls.token=re.search(r'name="framerelay-token" content="([^"]+)"',html).group(1)
     @classmethod
     def tearDownClass(cls):
@@ -42,7 +42,7 @@ class StudioHTTPTests(unittest.TestCase):
         status,page,_=self.request(job['review_url']);self.assertEqual(status,200);self.assertIn(b'FrameRelay',page)
         status,part,h=self.request(f'/r/{jid}/reel.mp4',headers={'Range':'bytes=0-63'});self.assertEqual(status,206);self.assertEqual(len(part),64);self.assertEqual(h['Accept-Ranges'],'bytes')
         q=json.loads(self.request(f'/r/{jid}/qc.json')[1]);self.assertEqual(q['actual_frames'],149);self.assertLess(abs(q['audio_video_delta_seconds']),.1)
-        self.assertEqual(json.loads((self.project/'project.json').read_text()),self.data)
+        self.assertEqual(json.loads((self.project/'project.json').read_text(encoding='utf-8')),self.data)
     def test_queue_cancel(self):
         # A queued job is safely cancellable; running jobs are intentionally not aborted.
         with self.server.studio.lock:

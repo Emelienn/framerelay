@@ -28,7 +28,7 @@ class UnitTests(unittest.TestCase):
 class Integration(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
-        self.manifest=cli.demo(self.root);self.data=json.loads(self.manifest.read_text())
+        self.manifest=cli.demo(self.root);self.data=json.loads(self.manifest.read_text(encoding='utf-8'))
     def tearDown(self): self.tmp.cleanup()
     def save(self): cli.save_json(self.manifest,self.data)
     def test_render_demo_resume(self):
@@ -69,7 +69,7 @@ class Integration(unittest.TestCase):
         with self.assertRaises(cli.RelayError):cli.load_plan(self.manifest)
     def test_scaffold_no_overwrite(self):
         (self.root/'x10.png').touch();(self.root/'x2.png').touch()
-        m=cli.scaffold(self.root,'new.json');data=json.loads(m.read_text());names=[x['visual'] for x in data['shots']];self.assertLess(names.index('x2.png'),names.index('x10.png'))
+        m=cli.scaffold(self.root,'new.json');data=json.loads(m.read_text(encoding='utf-8'));names=[x['visual'] for x in data['shots']];self.assertLess(names.index('x2.png'),names.index('x10.png'))
         with self.assertRaises(cli.RelayError):cli.scaffold(self.root,'new.json')
     def test_short_scene_and_silence(self):
         self.data['shots']=[{'visual':'scene1.png','duration':1/24}];self.save();p=cli.load_plan(self.manifest,True);self.assertEqual(p.frames,1);self.assertEqual(p.cover_at,0)
