@@ -1,0 +1,27 @@
+{
+  "synthetic_only": true,
+  "video_frames": 144,
+  "video_duration_seconds": 6.0,
+  "audio_video_delta_seconds": 0.0,
+  "dialogue_samples": 288000,
+  "dialogue_cues": 3,
+  "visual_summary": {
+    "shots": 3,
+    "takes": 3,
+    "unique_decoded_paths": 3,
+    "unique_sample_windows": 3,
+    "readable_takes": 3,
+    "samples": 3,
+    "warnings": 0,
+    "errors": 0,
+    "selected_with_findings": 0,
+    "finding_counts": {}
+  },
+  "fictional_post_rows": 8,
+  "reports": {
+    "audio": "episode/audio/review.html",
+    "visual": "visual-review/index-standalone.html",
+    "video": "video-review/review.html",
+    "analytics": "fictional-analytics/report.html"
+  }
+}
